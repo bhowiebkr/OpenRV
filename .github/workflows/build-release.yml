@@ -1,0 +1,286 @@
+name: Build official release
+
+run-name: ${{ github.event_name == 'schedule' && 'Daily check' || format('Build {0}', inputs.tag || 'latest release') }}
+
+on:
+  schedule:
+    # Once a day, off the hour because GitHub delays jobs that start on the hour.
+    - cron: '23 5 * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Official release to build, for example v4.1.0. Empty: the latest.'
+        type: string
+        default: ''
+      force:
+        description: 'Build all packages again, also those already published'
+        type: boolean
+        default: false
+
+# A second run waits, so that it sees what the first one published.
+concurrency:
+  group: build-release
+  cancel-in-progress: false
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  UPSTREAM: AcademySoftwareFoundation/OpenRV
+
+jobs:
+  plan:
+    name: Find a release to build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: write # to keep the schedule enabled
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      version: ${{ steps.plan.outputs.version }}
+      commit: ${{ steps.plan.outputs.commit }}
+      linux: ${{ steps.plan.outputs.linux }}
+      desktop: ${{ steps.plan.outputs.desktop }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      # GitHub disables the schedule of a public repository after 60 days without
+      # a commit. Enabling the workflow again restarts that period.
+      - name: Keep the schedule enabled
+        if: github.event_name == 'schedule'
+        continue-on-error: true
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/build-release.yml/enable"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Plan
+        id: plan
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_FORCE: ${{ inputs.force }}
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet PyYAML==6.0.3
+          "$RUNNER_TEMP/venv/bin/python" scripts/plan.py
+
+      # The publish job reads this. The schedule also counts these artifacts to
+      # know how many times it has tried a release.
+      - name: Save the plan
+        if: steps.plan.outputs.tag != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: plan-${{ steps.plan.outputs.tag }}
+          path: plan.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 90
+
+  linux:
+    name: ${{ matrix.label }}
+    needs: plan
+    if: needs.plan.outputs.tag != '' && needs.plan.outputs.linux != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.linux) }}
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    container:
+      image: ${{ matrix.image }}
+      # The next two settings are the same as in the upstream CI. Without PATH,
+      # steps lose /usr/bin on amd64/rockylinux:9. The build action deletes what
+      # is in the volumes to make room on the host's disk.
+      env:
+        PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+      volumes:
+        - /usr/local/lib/android:/github/home/android
+        - /usr/share/dotnet:/github/home/dotnet
+        - /opt/ghc:/github/home/ghc
+        - /usr/local/.ghcup:/github/home/.ghcup
+        - /usr/local/graalvm:/github/home/graalvm
+        - /usr/local/share/powershell:/github/home/powershell
+        - /usr/local/share/chromium:/github/home/chromium
+        - /usr/local/lib/node_modules:/github/home/node_modules
+        - /opt/hostedtoolcache:/github/home/hostedtoolcache
+        - /usr/local/share/boost:/github/home/boost
+        - /usr/share/swift:/github/home/swift
+        - /usr/share/miniconda:/github/home/miniconda
+        - /usr/local/share/vcpkg:/github/home/vcpkg
+        - /home/runner/.cargo:/github/home/.cargo
+        - /home/runner/.rustup:/github/home/.rustup
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      ASSET: ${{ matrix.asset }}
+    steps:
+      - name: Install git
+        run: dnf install -y git
+
+      - name: Check out the official release
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ needs.plan.outputs.commit }}
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Check out the packaging scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: _release-tools
+          persist-credentials: false
+
+      - name: Write the build settings of this release
+        env:
+          WRAPPER: ${{ matrix.wrapper }}
+        run: |
+          mkdir -p _release-build
+          printf '%s\n' "$WRAPPER" > _release-build/action.yml
+          cat _release-build/action.yml
+
+      - name: Build
+        uses: ./_release-build
+
+      - name: Package
+        id: package
+        run: bash _release-tools/scripts/package.sh "$ASSET" "$VERSION"
+
+      - name: Test the package
+        run: bash _release-tools/scripts/smoke-test.sh "$ASSET" "$VERSION" rvls
+
+      - name: Check the main program
+        continue-on-error: true
+        timeout-minutes: 5
+        run: bash _release-tools/scripts/smoke-test.sh "$ASSET" "$VERSION" rv
+
+      - name: Save the package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+          retention-days: 7
+
+      - name: Save a package that failed its test
+        if: failure() && steps.package.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: failed-${{ matrix.asset }}
+          path: ${{ matrix.asset }}
+          overwrite: true
+          compression-level: 0
+          retention-days: 7
+
+  desktop:
+    name: ${{ matrix.label }}
+    needs: plan
+    if: needs.plan.outputs.tag != '' && needs.plan.outputs.desktop != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.desktop) }}
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      ASSET: ${{ matrix.asset }}
+      SCCACHE_GHA_ENABLED: false
+    steps:
+      - name: Check out the official release
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ needs.plan.outputs.commit }}
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Check out the packaging scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: _release-tools
+          persist-credentials: false
+
+      - name: Write the build settings of this release
+        env:
+          WRAPPER: ${{ matrix.wrapper }}
+        run: |
+          mkdir -p _release-build
+          printf '%s\n' "$WRAPPER" > _release-build/action.yml
+          cat _release-build/action.yml
+
+      - name: Build
+        uses: ./_release-build
+
+      - name: Package
+        id: package
+        run: bash _release-tools/scripts/package.sh "$ASSET" "$VERSION"
+
+      - name: Test the package
+        run: bash _release-tools/scripts/smoke-test.sh "$ASSET" "$VERSION" rvls
+
+      - name: Check the main program
+        continue-on-error: true
+        timeout-minutes: 5
+        run: bash _release-tools/scripts/smoke-test.sh "$ASSET" "$VERSION" "${{ matrix.system == 'macos' && 'RV' || 'rv' }}"
+
+      - name: Save the package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+          retention-days: 7
+
+      - name: Save a package that failed its test
+        if: failure() && steps.package.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: failed-${{ matrix.asset }}
+          path: ${{ matrix.asset }}
+          overwrite: true
+          compression-level: 0
+          retention-days: 7
+
+  # The only job that can change this repository. It runs no upstream code.
+  publish:
+    name: Publish
+    needs: [plan, linux, desktop]
+    # Also when a build failed: the packages that did build are published, and
+    # the next run builds the missing ones.
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.tag != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Get the plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plan-${{ needs.plan.outputs.tag }}
+
+      - name: Get the packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: OpenRV-*
+          path: packages
+          merge-multiple: true
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/publish.py plan.json packages

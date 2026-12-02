@@ -1,0 +1,2 @@
+# Windows runners convert line endings by default, which breaks the scripts.
+* text=auto eol=lf
